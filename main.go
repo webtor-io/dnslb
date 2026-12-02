@@ -208,6 +208,10 @@ func syncDNS(ctx context.Context, cl *kubernetes.Clientset, api *cloudflare.API,
 		}
 	}
 	// log.Debugf("%v %+v %+v %+v", domain, d.Service, ips, nodesIps)
+	if len(ips) == 0 {
+		log.Warnf("no ready nodes for domain=\"%s\", keeping existing records", domain)
+		return nil
+	}
 	parts := strings.Split(domain, ".")
 	zone := strings.Join(parts[len(parts)-2:], ".")
 	proxied := false
@@ -345,7 +349,7 @@ func getServiceIPs(ctx context.Context, cl *kubernetes.Clientset, n string, ns s
 	}
 	nodes := []string{}
 	for _, p := range pods.Items {
-		if p.Status.Phase == corev1.PodRunning {
+		if podReady(p) {
 			exist := false
 			for _, n := range nodes {
 				if p.Spec.NodeName == n {
@@ -434,7 +438,7 @@ func getRunningNodes(ctx context.Context, cl *kubernetes.Clientset) ([]string, e
 	}
 	nodes := []string{}
 	for _, p := range pods.Items {
-		if p.Status.Phase == corev1.PodRunning {
+		if podReady(p) {
 			exist := false
 			for _, n := range nodes {
 				if p.Spec.NodeName == n {
@@ -599,4 +603,18 @@ func init() {
 		5,
 		"number of concurrent dns syncs [$CONCURRENCY]",
 	)
+}
+
+// podReady: on an unreachable node the pod stays in phase Running forever,
+// only its Ready condition drops to False (node lifecycle controller).
+func podReady(p corev1.Pod) bool {
+	if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
+		return false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
