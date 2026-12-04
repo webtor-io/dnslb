@@ -29,6 +29,7 @@ client-side. So keep in mind if some of your nodes goes down users may still try
 2. Checks whether they are running or not and gets IPs of nodes they are running on.
 3. Searches for ingress-objects and gets all domains that are defined in them (hosts and TLS sections).
 4. Publishes A-records for each domain and each node IP to DNS-provider.
+5. DNS-only records get a 60 s TTL, the lowest Cloudflare allows below Enterprise: resolvers keep a dropped node for that long. Proxied records stay on Auto.
 
 ## What DNS providers are supported?
 
