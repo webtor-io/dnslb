@@ -392,6 +392,7 @@ func getDomains(ctx context.Context, cl kubernetes.Interface) (map[string]Domain
 		// hosts. Hosts are keyed by name and the last Ingress wins, so without
 		// this the twin would rewrite the original's records.
 		if i.Annotations[annotationPrefix+"ignore"] == "true" {
+			log.Debugf("skip ingress=%s/%s: %signore", i.Namespace, i.Name, annotationPrefix)
 			continue
 		}
 		n := i.Spec.Rules[0].HTTP.Paths[0].Backend.Service.Name

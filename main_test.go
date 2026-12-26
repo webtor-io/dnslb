@@ -222,6 +222,8 @@ func TestWantedRecords(t *testing.T) {
 	// Controller (release nginx-ingress-nic): pods of both releases count, a
 	// shadow release of the new one (nginx-ingress-nic-shadow, in its own
 	// namespace) never does, and a drain label takes a node out of DNS.
+	pn, ps, ns, nat := podNamespace, podSelector, nodeSelector, nodeAddressType
+	t.Cleanup(func() { podNamespace, podSelector, nodeSelector, nodeAddressType = pn, ps, ns, nat })
 	podNamespace = "nginx-ingress"
 	podSelector = "app.kubernetes.io/instance in (nginx-ingress,nginx-ingress-nic)"
 	nodeSelector = "example.com/dnslb-drain!=true"
@@ -238,6 +240,9 @@ func TestWantedRecords(t *testing.T) {
 		"old":    {"nginx-ingress", "ingress-nginx", "nginx-ingress"},
 		"nic":    {"nginx-ingress", "nginx-ingress", "nginx-ingress-nic"},
 		"shadow": {"nginx-ingress-shadow", "nginx-ingress", "nginx-ingress-nic-shadow"},
+		// Each lock alone: the shadow in the main namespace, and the main release name in another namespace.
+		"shadow-same-ns": {"nginx-ingress", "nginx-ingress", "nginx-ingress-nic-shadow"},
+		"nic-other-ns":   {"nginx-ingress-shadow", "nginx-ingress", "nginx-ingress-nic"},
 	}
 	everyOld := []string{"old/edge-1", "old/edge-2", "old/worker-1", "old/worker-2"}
 	edges := []string{"192.0.2.1", "192.0.2.2"}
@@ -261,6 +266,18 @@ func TestWantedRecords(t *testing.T) {
 			// a node in DNS whose :443 nobody serves.
 			name:  "a shadow pod does not keep a node whose controller is gone",
 			ready: []string{"shadow/edge-1", "old/edge-2", "shadow/worker-1", "old/worker-2"},
+			web:   []string{"192.0.2.2"},
+			api:   []string{"192.0.2.12"},
+		},
+		{
+			name:  "the instance selector alone keeps the shadow out",
+			ready: []string{"shadow-same-ns/edge-1", "old/edge-2", "shadow-same-ns/worker-1", "old/worker-2"},
+			web:   []string{"192.0.2.2"},
+			api:   []string{"192.0.2.12"},
+		},
+		{
+			name:  "the pod namespace alone keeps another namespace out",
+			ready: []string{"nic-other-ns/edge-1", "old/edge-2", "nic-other-ns/worker-1", "old/worker-2"},
 			web:   []string{"192.0.2.2"},
 			api:   []string{"192.0.2.12"},
 		},
