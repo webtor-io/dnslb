@@ -15,6 +15,10 @@ import (
 
 	"github.com/cloudflare/cloudflare-go"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func pod(phase corev1.PodPhase, ready corev1.ConditionStatus) corev1.Pod {
@@ -211,4 +215,162 @@ func TestSyncDNS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWantedRecords(t *testing.T) {
+	// Moving from ingress-nginx (release nginx-ingress) to NGINX Ingress
+	// Controller (release nginx-ingress-nic): pods of both releases count, a
+	// shadow release of the new one (nginx-ingress-nic-shadow, in its own
+	// namespace) never does, and a drain label takes a node out of DNS.
+	pn, ps, ns, nat := podNamespace, podSelector, nodeSelector, nodeAddressType
+	t.Cleanup(func() { podNamespace, podSelector, nodeSelector, nodeAddressType = pn, ps, ns, nat })
+	podNamespace = "nginx-ingress"
+	podSelector = "app.kubernetes.io/instance in (nginx-ingress,nginx-ingress-nic)"
+	nodeSelector = "example.com/dnslb-drain!=true"
+	nodeAddressType = "InternalIP"
+
+	nodes := map[string]struct{ role, ip string }{
+		"edge-1":   {"example.com/edge", "192.0.2.1"},
+		"edge-2":   {"example.com/edge", "192.0.2.2"},
+		"worker-1": {"example.com/worker", "192.0.2.11"},
+		"worker-2": {"example.com/worker", "192.0.2.12"},
+	}
+	// Labels the two charts put on their pods: ingress-nginx and nginx-ingress.
+	controllers := map[string]struct{ ns, name, instance string }{
+		"old":    {"nginx-ingress", "ingress-nginx", "nginx-ingress"},
+		"nic":    {"nginx-ingress", "nginx-ingress", "nginx-ingress-nic"},
+		"shadow": {"nginx-ingress-shadow", "nginx-ingress", "nginx-ingress-nic-shadow"},
+		// Each lock alone: the shadow in the main namespace, and the main release name in another namespace.
+		"shadow-same-ns": {"nginx-ingress", "nginx-ingress", "nginx-ingress-nic-shadow"},
+		"nic-other-ns":   {"nginx-ingress-shadow", "nginx-ingress", "nginx-ingress-nic"},
+	}
+	everyOld := []string{"old/edge-1", "old/edge-2", "old/worker-1", "old/worker-2"}
+	edges := []string{"192.0.2.1", "192.0.2.2"}
+	workers := []string{"192.0.2.11", "192.0.2.12"}
+
+	for _, tc := range []struct {
+		name    string
+		ready   []string // controller/node of every Ready ingress pod
+		drained []string
+		web     []string // nil: no record wanted, the existing ones stay
+		api     []string
+	}{
+		{
+			name:  "a twin Ingress does not rewrite the original's records",
+			ready: everyOld,
+			web:   edges,
+			api:   workers,
+		},
+		{
+			// The shadow shares the new chart's name label: counted, it would keep
+			// a node in DNS whose :443 nobody serves.
+			name:  "a shadow pod does not keep a node whose controller is gone",
+			ready: []string{"shadow/edge-1", "old/edge-2", "shadow/worker-1", "old/worker-2"},
+			web:   []string{"192.0.2.2"},
+			api:   []string{"192.0.2.12"},
+		},
+		{
+			name:  "the instance selector alone keeps the shadow out",
+			ready: []string{"shadow-same-ns/edge-1", "old/edge-2", "shadow-same-ns/worker-1", "old/worker-2"},
+			web:   []string{"192.0.2.2"},
+			api:   []string{"192.0.2.12"},
+		},
+		{
+			name:  "the pod namespace alone keeps another namespace out",
+			ready: []string{"nic-other-ns/edge-1", "old/edge-2", "nic-other-ns/worker-1", "old/worker-2"},
+			web:   []string{"192.0.2.2"},
+			api:   []string{"192.0.2.12"},
+		},
+		{
+			name:  "a pod of the new release counts",
+			ready: []string{"nic/edge-1", "old/edge-2", "nic/worker-1", "old/worker-2"},
+			web:   edges,
+			api:   workers,
+		},
+		{
+			name:    "a drained node leaves every record",
+			ready:   everyOld,
+			drained: []string{"edge-1", "worker-1"},
+			web:     []string{"192.0.2.2"},
+			api:     []string{"192.0.2.12"},
+		},
+		{
+			name:    "a domain with every node drained keeps its records",
+			ready:   everyOld,
+			drained: []string{"edge-1", "edge-2"},
+			api:     workers,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{
+				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "web"}}},
+				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "api"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "api"}}},
+				ingress("web", map[string]string{
+					"dnslb/node-selector":      "[web.example.com]example.com/edge=true",
+					"dnslb/skip-service-check": "web.example.com",
+				}, "web.example.com"),
+				// Listed after the original, as the apiserver sorts by name; worst case, no dnslb annotations of its own.
+				ingress("web-nic", map[string]string{"dnslb/ignore": "true"}, "web.example.com"),
+				ingress("api", map[string]string{
+					"dnslb/node-selector": "[api.example.com,*.api.example.com]example.com/worker=true",
+				}, "api.example.com", "*.api.example.com"),
+			}
+			for name, n := range nodes {
+				l := map[string]string{n.role: "true"}
+				for _, d := range tc.drained {
+					if d == name {
+						l["example.com/dnslb-drain"] = "true"
+					}
+				}
+				objs = append(objs, &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Labels: l},
+					Status: corev1.NodeStatus{
+						Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: n.ip}},
+						Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					},
+				})
+			}
+			for _, w := range []string{"worker-1", "worker-2"} {
+				objs = append(objs, readyPod("default", "api-"+w, w, map[string]string{"app": "api"}))
+			}
+			for _, r := range tc.ready {
+				c, node, _ := strings.Cut(r, "/")
+				ctl := controllers[c]
+				objs = append(objs, readyPod(ctl.ns, r, node, map[string]string{
+					"app.kubernetes.io/name":     ctl.name,
+					"app.kubernetes.io/instance": ctl.instance,
+				}))
+			}
+			cl := fake.NewSimpleClientset(objs...)
+			domains, err := getDomains(context.Background(), cl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]record{"api.example.com": {IPs: tc.api}, "*.api.example.com": {IPs: tc.api}}
+			if tc.web != nil {
+				want["web.example.com"] = record{IPs: tc.web}
+			}
+			if got := wantedRecords(context.Background(), cl, domains); !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %v\nwant %v", got, want)
+			}
+		})
+	}
+}
+
+func ingress(name string, annotations map[string]string, hosts ...string) *networkingv1.Ingress {
+	i := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, Annotations: annotations}}
+	backend := strings.TrimSuffix(name, "-nic")
+	for _, h := range hosts {
+		i.Spec.Rules = append(i.Spec.Rules, networkingv1.IngressRule{Host: h, IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
+			Paths: []networkingv1.HTTPIngressPath{{Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: backend}}}},
+		}}})
+	}
+	return i
+}
+
+func readyPod(ns, name, node string, labels map[string]string) *corev1.Pod {
+	p := pod(corev1.PodRunning, corev1.ConditionTrue)
+	p.ObjectMeta = metav1.ObjectMeta{Namespace: ns, Name: strings.ReplaceAll(name, "/", "-"), Labels: labels}
+	p.Spec.NodeName = node
+	return &p
 }

@@ -191,7 +191,7 @@ func run(synced map[string]record, failed map[string]failure) error {
 
 // wantedRecords leaves out a domain with no ready node, so its existing
 // records are kept.
-func wantedRecords(ctx context.Context, cl *kubernetes.Clientset, domains map[string]Domain) map[string]record {
+func wantedRecords(ctx context.Context, cl kubernetes.Interface, domains map[string]Domain) map[string]record {
 	bySelector := map[string][]string{}
 	want := map[string]record{}
 	for name, d := range domains {
@@ -378,7 +378,7 @@ func syncDNS(ctx context.Context, api *cloudflare.API, domain string, want recor
 	return firstErr
 }
 
-func getDomains(ctx context.Context, cl *kubernetes.Clientset) (map[string]Domain, error) {
+func getDomains(ctx context.Context, cl kubernetes.Interface) (map[string]Domain, error) {
 	hosts := map[string]Domain{}
 	svcs := map[string]*Service{}
 
@@ -388,6 +388,13 @@ func getDomains(ctx context.Context, cl *kubernetes.Clientset) (map[string]Domai
 		return nil, errors.Wrap(err, "failed to get ingress")
 	}
 	for _, i := range ings.Items {
+		// A twin Ingress served by another controller repeats the original's
+		// hosts. Hosts are keyed by name and the last Ingress wins, so without
+		// this the twin would rewrite the original's records.
+		if i.Annotations[annotationPrefix+"ignore"] == "true" {
+			log.Debugf("skip ingress=%s/%s: %signore", i.Namespace, i.Name, annotationPrefix)
+			continue
+		}
 		n := i.Spec.Rules[0].HTTP.Paths[0].Backend.Service.Name
 		svc := &Service{Name: n, Namespace: i.Namespace}
 		if s, ok := svcs[n]; ok {
@@ -438,7 +445,7 @@ func getDomains(ctx context.Context, cl *kubernetes.Clientset) (map[string]Domai
 
 }
 
-func getServiceIPs(ctx context.Context, cl *kubernetes.Clientset, n string, ns string) ([]string, error) {
+func getServiceIPs(ctx context.Context, cl kubernetes.Interface, n string, ns string) ([]string, error) {
 	svc, err := cl.CoreV1().Services(ns).Get(ctx, n, metav1.GetOptions{})
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to find svc")
@@ -471,7 +478,7 @@ func getServiceIPs(ctx context.Context, cl *kubernetes.Clientset, n string, ns s
 	return ips, nil
 }
 
-func getNodesIPs(ctx context.Context, cl *kubernetes.Clientset, selector string) ([]string, error) {
+func getNodesIPs(ctx context.Context, cl kubernetes.Interface, selector string) ([]string, error) {
 	nodes, err := getNodes(ctx, cl, selector)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get nodes")
@@ -483,7 +490,7 @@ func getNodesIPs(ctx context.Context, cl *kubernetes.Clientset, selector string)
 	return ips, nil
 }
 
-func getIPs(ctx context.Context, cl *kubernetes.Clientset, nodes []string) ([]string, error) {
+func getIPs(ctx context.Context, cl kubernetes.Interface, nodes []string) ([]string, error) {
 
 	res := []string{}
 
@@ -502,7 +509,7 @@ func getIPs(ctx context.Context, cl *kubernetes.Clientset, nodes []string) ([]st
 	return res, nil
 }
 
-func getNodes(ctx context.Context, cl *kubernetes.Clientset, selector string) ([]string, error) {
+func getNodes(ctx context.Context, cl kubernetes.Interface, selector string) ([]string, error) {
 	runNodes, err := getRunningNodes(ctx, cl)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get running nodes")
@@ -529,7 +536,7 @@ func getNodes(ctx context.Context, cl *kubernetes.Clientset, selector string) ([
 	return nodes, nil
 }
 
-func getRunningNodes(ctx context.Context, cl *kubernetes.Clientset) ([]string, error) {
+func getRunningNodes(ctx context.Context, cl kubernetes.Interface) ([]string, error) {
 	opts := metav1.ListOptions{}
 	if podSelector != "" {
 		opts.LabelSelector = podSelector
@@ -556,7 +563,7 @@ func getRunningNodes(ctx context.Context, cl *kubernetes.Clientset) ([]string, e
 	return nodes, nil
 }
 
-func getSelectedNodes(ctx context.Context, cl *kubernetes.Clientset, selector string) ([]string, error) {
+func getSelectedNodes(ctx context.Context, cl kubernetes.Interface, selector string) ([]string, error) {
 	sel := []string{}
 	if nodeSelector != "" {
 		sel = append(sel, nodeSelector)

@@ -82,6 +82,12 @@ By adding special annotation to your ingress-objects you can modify **dnslb** be
 
 `dnslb/cloudflare-proxied` - specifies which domains should be proxied through Cloudflare (example value `example.org,someothere.org`). By default all records are created with `DNS only`.
 
+`dnslb/ignore: "true"` - dnslb skips the Ingress entirely. Use it on a second Ingress that repeats another one's hosts (for example, one served by a different controller during a migration): hosts are keyed by name and the last Ingress listed wins.
+
+## Draining a node
+
+`-node-selector` is ANDed with every domain's own selector, so `-node-selector='example.com/dnslb-drain!=true'` lets you take a node out of every record by labelling it `example.com/dnslb-drain=true` (`!=` also matches nodes without the label). A domain whose every node is drained keeps its existing records.
+
 ## Helm chart
 You can find helm-chart [there](https://github.com/webtor-io/helm-charts/tree/master/charts/dnslb).
 
